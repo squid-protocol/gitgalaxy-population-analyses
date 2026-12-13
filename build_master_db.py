@@ -1,5 +1,7 @@
 import argparse
 import gzip
+import io
+import lzma
 import os
 import shutil
 import sqlite3
@@ -29,8 +31,37 @@ CORE_TABLES = ['repo_data', 'file_data', 'function_data']
 # repo_data/file_data/function_data still merge normally.
 OPTIONAL_TABLES = ['folder_data', 'class_data', 'excluded_artifacts']
 
+class _SplitReader(io.RawIOBase):
+    """The byte stream of `split` parts read back to back, so lzma can decompress a split .xz as one file."""
+
+    def __init__(self, parts):
+        super().__init__()
+        self._parts = list(parts)
+        self._fh = None
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        while True:
+            if self._fh is None:
+                if not self._parts:
+                    return 0
+                self._fh = open(self._parts.pop(0), "rb")
+            n = self._fh.readinto(buf)
+            if n:
+                return n
+            self._fh.close()
+            self._fh = None
+
+    def close(self):
+        if self._fh is not None:
+            self._fh.close()
+        super().close()
+
+
 def find_database_files():
-    """Finds all SQLite databases (plain or gzip-compressed) in the input directories."""
+    """Finds all SQLite databases (plain, gzip- or xz-compressed) in the input directories."""
     db_files = []
     for directory in INPUT_DIRS:
         if directory.exists():
@@ -40,6 +71,11 @@ def find_database_files():
             # gitgalaxy-raw-output's batch_process.py gzips these to stay under
             # GitHub's per-file limit; unzip them transparently at merge time.
             db_files.extend(directory.rglob("*_master.db.gz"))
+            # The biggest repos (linux, freebsd-src) ship xz: gzip leaves them over 100 MB. When even xz is
+            # over the limit the .xz is split into <name>.xz.part00, .part01, ... (`split -b 90M -d -a 2`);
+            # .part00 stands for the whole set.
+            db_files.extend(directory.rglob("*_master.db.xz"))
+            db_files.extend(directory.rglob("*_master.db.xz.part00"))
     return db_files
 
 def clone_table_schema(master_cursor, source_cursor, table):
@@ -109,10 +145,15 @@ def merge_databases():
 
         tmp_decompressed = None
         connect_path = db_path
-        if db_path.suffix == ".gz":
+        if db_path.suffix in (".gz", ".xz", ".part00"):
             tmp_fd, tmp_name = tempfile.mkstemp(suffix=".db")
             os.close(tmp_fd)
-            with gzip.open(db_path, "rb") as f_in, open(tmp_name, "wb") as f_out:
+            if db_path.suffix == ".part00":
+                source = _SplitReader(sorted(db_path.parent.glob(db_path.name[: -len("00")] + "[0-9][0-9]")))
+                f_in_ctx = lzma.open(source, "rb")
+            else:
+                f_in_ctx = (gzip.open if db_path.suffix == ".gz" else lzma.open)(db_path, "rb")
+            with f_in_ctx as f_in, open(tmp_name, "wb") as f_out:
                 shutil.copyfileobj(f_in, f_out)
             tmp_decompressed = Path(tmp_name)
             connect_path = tmp_decompressed
