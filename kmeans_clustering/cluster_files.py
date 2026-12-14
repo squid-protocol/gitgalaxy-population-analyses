@@ -18,6 +18,8 @@ import warnings
 import argparse
 import concurrent.futures
 import multiprocessing
+from archetype_naming import (SIGNAL_COLUMN_MAP, COLUMN_SIGNAL_MAP, RETIRED_COLUMNS, carry_names,
+                              registry_centroids, save_level, assert_names_ok)
 
 warnings.filterwarnings('ignore')
 
@@ -28,6 +30,73 @@ DB_PATH = SCRIPT_DIR.parent / "data" / "gitgalaxy_master.db"
 # =========================================================================
 # MULTIPROCESSING WORKER
 # =========================================================================
+
+# (low word, high word) used to split twin names, by telemetry feature.
+FILE_QUALIFIERS = {
+    "log_coding_loc": ("Small", "Large"),
+    "log_dependency_density": ("Isolated", "Coupled"),
+    "log_control_flow_ratio": ("Linear", "Branchy"),
+    "log_encapsulation_ratio": ("Global-State", "Encapsulated"),
+    "func_z_max": ("Uniform", "Spiky"),
+    "log_avg_func_args": ("Narrow-Signature", "Wide-Signature"),
+}
+
+SIGNAL_LABELS = {
+    "arch_io": "I/O", "arch_api": "API", "arch_import": "Import", "arch_globals": "Global-State",
+    "arch_concurrency": "Concurrency", "arch_ui_framework": "UI", "arch_events": "Event",
+    "arch_serialization": "Serialization", "arch_scientific": "Numeric", "arch_hardware": "Hardware",
+    "arch_dependency_injection": "DI", "arch_ipc": "IPC", "arch_inline_asm": "Inline-Asm",
+    "def_test": "Test", "def_safety": "Guard", "def_cleanup": "Cleanup", "def_encapsulation": "Accessor",
+    "def_listeners": "Listener", "def_telemetry": "Telemetry", "def_auth": "Auth", "def_freeze_hits": "Const",
+    "def_sync_locks": "Lock", "struct_decorators": "Annotation", "struct_generics": "Generic",
+    "struct_closures": "Closure", "struct_macros": "Macro", "struct_class_start": "Class",
+    "struct_func_start": "Function-Dense", "struct_branch": "Branch", "struct_args": "Parameter",
+    "struct_comprehensions": "Comprehension", "struct_var_decl": "Declaration", "struct_linear": "Block",
+    "state_flux": "Mutation", "state_pointers": "Pointer", "state_memory_alloc": "Allocation",
+    "state_cast_hits": "Cast", "state_print_hits": "Print", "state_bailout_hits": "Abort",
+    "state_heat_triggers": "Reflection", "state_danger": "Exec", "bitwise_ops": "Bitwise",
+}
+
+
+def _function_names():
+    """Function archetype names in cluster order (log_micro_<i>_pct indexes them)."""
+    import ast
+    p = SCRIPT_DIR / "ml_inference_brain_functions_labeled.txt"
+    try:
+        return list(ast.literal_eval(p.read_text(encoding="utf-8").split("=", 1)[1].strip())["cluster_names"])
+    except Exception:
+        return []
+
+
+def _describe_file_cluster(scaled, raw, feats, fn_names):
+    """A readable name + one-line definition from a file centroid."""
+    sc = dict(zip(feats, scaled))
+    loc = float(np.expm1(raw.get("log_coding_loc", 0.0)))
+    noun = "Snippets" if loc < 40 else ("Modules" if loc >= 400 else "Files")
+    dens = sorted(((v, f) for f, v in sc.items() if f.startswith("log_density_")), reverse=True)
+    top = [(v, f[len("log_density_"):]) for v, f in dens if v >= 0.75][:2]
+    shares = sorted(((float(np.expm1(raw[f])), int(f.split("_")[2])) for f in feats if f.startswith("log_micro_")),
+                    reverse=True)
+    lead = ""
+    if shares and fn_names and shares[0][0] >= 45 and shares[0][1] < len(fn_names):
+        lead = fn_names[shares[0][1]]
+    strong_signal = bool(top) and top[0][0] >= 1.5
+    if lead and (shares[0][0] >= 60 or not strong_signal):
+        # a clear function-archetype majority is the more readable identity
+        name = f"{lead}-Led {noun}"
+    elif top:
+        label = "/".join(SIGNAL_LABELS.get(c, c.split("_", 1)[-1].replace("_", " ").title()) for _, c in top)
+        name = f"{label}-Heavy {noun}"
+    else:
+        name = f"Mixed {noun}"
+    why = f"~{loc:.0f} coding LOC at centre"
+    if top:
+        why += "; dense in " + ", ".join(f"{c} (+{v:.1f} IQR)" for v, c in top)
+    if lead:
+        why += f"; {shares[0][0]:.0f}% of functions are {lead}"
+    return name, why
+
+
 def _evaluate_single_k(args):
     test_k, X_data, X_sample, sample_idx, n_init_val, max_iter_val = args
     
@@ -38,7 +107,7 @@ def _evaluate_single_k(args):
     sil_score = silhouette_score(X_sample, sample_labels)
     return test_k, wcss, sil_score
 
-def run_dna_clustering(target_language=None, force_k=None, accuracy='medium'):
+def run_dna_clustering(target_language=None, force_k=None, accuracy='medium', canonical=False):
     if not DB_PATH.exists():
         print(f"❌ Error: Master Database not found at {DB_PATH}")
         return None, 0.0, 0.0
@@ -173,33 +242,9 @@ def run_dna_clustering(target_language=None, force_k=None, accuracy='medium'):
     # struct_branch, state_flux, ...) are kept and bridged, while non-DNA columns
     # the old denylist missed (ai_threat_score, betweenness_score, appsec_god_mode,
     # graph metrics, ...) map to nothing and are dropped.
-    SHORT_KEY_MAP = {  # signal_key -> recorded db column (mirror of record_keeper.SHORT_KEY_MAP)
-        "branch": "struct_branch", "structural_boundaries": "struct_linear", "args": "struct_args",
-        "func_start": "struct_func_start", "class_start": "struct_class_start", "closures": "struct_closures",
-        "comprehensions": "struct_comprehensions", "macros": "struct_macros", "decorators": "struct_decorators",
-        "generics": "struct_generics", "core_var_decl": "struct_var_decl", "indent_tabs": "struct_tabs",
-        "indent_spaces": "struct_spaces", "design_camel_case": "struct_camel_case",
-        "design_snake_case": "struct_snake_case", "design_pascal_case": "struct_pascal_case",
-        "design_upper_case": "struct_upper_case", "design_short_vars": "struct_short_vars",
-        "design_long_vars": "struct_long_vars", "state_mutation": "state_flux",
-        "high_risk_execution": "state_danger", "dead_code": "state_graveyard",
-        "safety_bypasses": "state_safety_neg", "unreferenced_by_name": "state_unreferenced",
-        "duplicate_logic": "state_slop_duplicates", "planned_debt": "state_planned_debt",
-        "fragile_debt": "state_fragile_debt", "panics_and_aborts": "state_bailout_hits",
-        "thread_sleeps": "state_halt_hits", "reflection_metaprogramming": "state_heat_triggers",
-        "pointers": "state_pointers", "memory_alloc": "state_memory_alloc", "explicit_casts": "state_cast_hits",
-        "debug_prints": "state_print_hits", "io": "arch_io", "api": "arch_api", "concurrency": "arch_concurrency",
-        "import": "arch_import", "ui_framework": "arch_ui_framework", "globals": "arch_globals",
-        "ipc_rpc_bridges": "arch_ipc", "ssr_boundaries": "arch_ssr_boundaries", "events": "arch_events",
-        "scientific": "arch_scientific", "dependency_injection": "arch_dependency_injection",
-        "hardware_bridge": "arch_hardware", "cryptography": "arch_crypto",
-        "serialization_parsing": "arch_serialization", "regex_execution": "arch_regex",
-        "time_date_logic": "arch_time", "feature_flags": "arch_feature_flags", "inline_asm": "arch_inline_asm",
-        "safety": "def_safety", "immutability_locks": "def_freeze_hits", "cleanup": "def_cleanup",
-        "sync_locks": "def_sync_locks", "test": "def_test", "test_skip": "def_test_skip", "doc": "def_doc",
-        "listeners": "def_listeners", "encapsulation": "def_encapsulation", "auth_middleware": "def_auth",
-        "telemetry": "def_telemetry", "ownership": "def_ownership", "spec_exposure": "def_spec_exposure",
-    }
+    # The signal->column bridge lives in archetype_naming.SIGNAL_COLUMN_MAP (one copy for every
+    # trainer). Retired signals (feature_flags, gitgalaxy#4114) are absent from it.
+    SHORT_KEY_MAP = SIGNAL_COLUMN_MAP
     COL2SIG = {col: sig for sig, col in SHORT_KEY_MAP.items()}
 
     # Find the standard hit columns AND raw counts (like function_count, class_count, popularity)
@@ -365,11 +410,40 @@ def run_dna_clustering(target_language=None, force_k=None, accuracy='medium'):
     # =========================================================================
     best_k = k_values[0]
     
-    # Fully automated generic naming for rapid prototyping
-    professional_names = [f"file_cluster_{i}" for i in range(best_k)]
-
     medians = [round(x, 3) for x in scaler.center_.tolist()]
     iqrs = [round(x, 3) for x in scaler.scale_.tolist()]
+
+    # ---- NAMES (gitgalaxy#4111): carried from the saved taxonomy, else described from the centroid.
+    raw_centroids = kmeans.cluster_centers_ * scaler.scale_ + scaler.center_
+    new_cents = [dict(zip(cluster_features, map(float, c))) for c in raw_centroids]
+    prev_names, prev_cents = registry_centroids("file")
+    carried = carry_names(new_cents, prev_names, prev_cents, scale=dict(zip(cluster_features, scaler.scale_)))
+    fn_names = _function_names()
+    described, definitions = [], {}
+    for i in range(best_k):
+        nm, why = _describe_file_cluster(kmeans.cluster_centers_[i], new_cents[i], cluster_features, fn_names)
+        described.append(nm)
+        definitions[i] = why
+    from archetype_naming import make_unique, load_taxonomy
+    described = make_unique(described, new_cents, FILE_QUALIFIERS)
+    professional_names = []
+    for i in range(best_k):
+        nm = carried[i] if carried[i] and carried[i] not in professional_names else described[i]
+        professional_names.append(nm)
+    professional_names = make_unique(professional_names, new_cents, FILE_QUALIFIERS)
+    assert_names_ok("file", professional_names)
+    saved_defs = {a["name"]: a.get("definition") for a in
+                  (load_taxonomy().get("levels", {}).get("file") or {}).get("archetypes", [])}
+    shares = pd.Series(cluster_labels).value_counts(normalize=True)
+    if canonical:
+        save_level("file", [
+            {"name": n, "definition": saved_defs.get(n) or definitions[i],
+             "share": round(float(shares.get(i, 0.0)), 4),
+             "centroid": {f: round(v, 5) for f, v in new_cents[i].items()}}
+            for i, n in enumerate(professional_names)], meta={"k": int(best_k), "feature_space": "raw (pre-scaler)"})
+    print("\n🏷️  File archetype names:")
+    for i, n in enumerate(professional_names):
+        print(f"   {i:>2}: {n}  [{'carried' if carried[i] == n else 'described'}]  {shares.get(i, 0)*100:.1f}%  -- {definitions[i]}")
 
     # #ENGINE-PARITY: emit the self-describing contract (mirrors cluster_functions.py /
     # GENERAL_FUNCTION_INFERENCE_MODEL) so the engine builds its file vector in
@@ -395,7 +469,7 @@ def run_dna_clustering(target_language=None, force_k=None, accuracy='medium'):
     for i, name in enumerate(professional_names):
         if i < len(kmeans.cluster_centers_):
             centroid = [round(x, 3) for x in kmeans.cluster_centers_[i].tolist()]
-            py_string += f"        '{name}': {centroid},\n"
+            py_string += f"        {name!r}: {centroid},\n"
 
     py_string += "    }\n"
     py_string += "}\n"
@@ -420,6 +494,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--accuracy', type=str, choices=['micro', 'low', 'standard', 'medium', 'high'], default='standard')
     parser.add_argument('--cluster', type=int, default=None, help="Force a specific number of clusters (e.g., --cluster 24)")
+    parser.add_argument('--canonical', action='store_true',
+                        help="This fit is the shipping file model: save its names to archetype_taxonomy.json.")
     args = parser.parse_args()
     
     # ---> THE MLOPS STABILITY OVERRIDE <---
@@ -429,4 +505,4 @@ if __name__ == "__main__":
         print("\n🛡️  FORCED CLUSTER DETECTED: Automatically upgrading to HIGH accuracy for deterministic stability.")
         args.accuracy = 'high'
     
-    run_dna_clustering(force_k=args.cluster, accuracy=args.accuracy)
+    run_dna_clustering(force_k=args.cluster, accuracy=args.accuracy, canonical=args.canonical)

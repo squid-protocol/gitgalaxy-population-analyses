@@ -18,6 +18,8 @@ import warnings
 import argparse
 import concurrent.futures
 import multiprocessing
+from archetype_naming import (SIGNAL_COLUMN_MAP, COLUMN_SIGNAL_MAP, RETIRED_COLUMNS, carry_names,
+                              registry_centroids, save_level, assert_names_ok)
 
 warnings.filterwarnings('ignore')
 
@@ -46,6 +48,33 @@ def parse_concat_vector(val):
 # =========================================================================
 # MULTIPROCESSING WORKER
 # =========================================================================
+
+def _labelled_brain_centroids(path):
+    """(names, raw centroid dicts) from a hand-labelled function brain .txt (registry bootstrap)."""
+    import ast
+    if not Path(path).exists():
+        return [], []
+    b = ast.literal_eval(Path(path).read_text(encoding="utf-8").split("=", 1)[1].strip())
+    key = next(k for k in b if k.startswith("ARCHETYPES_K"))
+    feats, med, iqr = b["FEATURE_NAMES"], b["SCALER_MEDIANS"], b["SCALER_IQRS"]
+    w = [x if x else 1.0 for x in b.get("FEATURE_WEIGHTS", [1.0] * len(feats))]
+    cents = []
+    for c in b[key].values():
+        cents.append({f: (c[j] / w[j]) * iqr[j] + med[j] for j, f in enumerate(feats)})
+    return list(b["cluster_names"]), cents
+
+
+def _registry_definitions(level):
+    from archetype_naming import load_taxonomy
+    lv = load_taxonomy().get("levels", {}).get(level) or {}
+    return {a["name"]: a.get("definition", "") for a in lv.get("archetypes", [])}
+
+
+def _pretty_feature(f):
+    return (f.replace("log_density_", "").replace("log_", "").replace("arch_", "").replace("def_", "")
+             .replace("state_", "").replace("struct_", "").replace("_hits", "").replace("_", " ").title())
+
+
 def _evaluate_single_k(args):
     # Cleanly unpack all 6 arguments passed from the main process
     test_k, X_data, X_sample, sample_idx, n_init_val, max_iter_val = args
@@ -58,7 +87,8 @@ def _evaluate_single_k(args):
     sil_score = silhouette_score(X_sample, sample_labels)
     return test_k, wcss, sil_score
 
-def run_dna_clustering(target_language=None, force_k=None, accuracy='standard', encapsulation_weight=1.0):
+def run_dna_clustering(target_language=None, force_k=None, accuracy='standard', encapsulation_weight=1.0,
+                       canonical=False):
     if not DB_PATH.exists():
         print(f"❌ Error: Master Database not found at {DB_PATH}")
         return None, 0.0, 0.0
@@ -177,11 +207,18 @@ def run_dna_clustering(target_language=None, force_k=None, accuracy='standard', 
     # Guard both: drop known non-count numerics, then keep only numeric-dtype columns.
     NON_FEATURE_NUMERICS = {
         'parent_class_id', 'start_line', 'is_public', 'is_documented',
+        # Call-graph metrics, a size metric and a flag the engine added after v2.9 (gitgalaxy#4111 retrain on
+        # v2.13): not hit counts, so "per 100 LOC" is meaningless. func_pagerank's IQR is ~0, so a few dozen
+        # outliers scaled to ~+15 IQR took 6 of 14 clusters and left one cluster holding 94% of functions.
+        'func_pagerank', 'func_fan_in', 'func_fan_out', 'impact', 'token_mass', 'has_header_comment',
     }
     dna_hit_cols = [
         c for c in dna_hit_cols
         if c not in NON_FEATURE_NUMERICS
         and pd.api.types.is_numeric_dtype(df[c])
+        # #ENGINE-PARITY (same rule as cluster_files.py): a density feature must map to a real engine signal,
+        # or DNA_SOURCES falls back to the column name, a key no hit_vector carries, and the engine reads 0.
+        and (c in COLUMN_SIGNAL_MAP or c in SIGNAL_COLUMN_MAP)
     ]
 
     # -------------------------------------------------------------------------
@@ -201,7 +238,7 @@ def run_dna_clustering(target_language=None, force_k=None, accuracy='standard', 
         'prompt_injection', 'agentic_rce',
     }
     n_inert_dropped = sum(1 for c in dna_hit_cols if c in ROSETTA_INERT_DROP)
-    dna_hit_cols = [c for c in dna_hit_cols if c not in ROSETTA_INERT_DROP]
+    dna_hit_cols = [c for c in dna_hit_cols if c not in ROSETTA_INERT_DROP and c not in RETIRED_COLUMNS]
 
     # (b) DATA-DRIVEN PREVALENCE PRUNE: corpus-adaptively drop any remaining density
     #     column that is <1% non-zero in this sample (catches the rest of the
@@ -476,11 +513,43 @@ def run_dna_clustering(target_language=None, force_k=None, accuracy='standard', 
     # =========================================================================
     best_k = k_values[0]
     
-    # Fully automated generic naming for rapid prototyping
-    professional_names = [f"fxn_cluster_{i}" for i in range(best_k)]
-
     medians = [round(x, 3) for x in scaler.center_.tolist()]
     iqrs = [round(x, 3) for x in scaler.scale_.tolist()]
+
+    # ---- NAMES: carried from the saved taxonomy, never placeholders (gitgalaxy#4111) ----
+    # Centroids go back to raw feature units (undo weights + RobustScaler) so they can be compared
+    # with the registry's saved centroids, which were fitted with a different scaler.
+    w_safe = np.where(feature_weights == 0, 1.0, feature_weights)
+    raw_centroids = (kmeans.cluster_centers_ / w_safe) * scaler.scale_ + scaler.center_
+    new_cents = [dict(zip(cluster_features, map(float, c))) for c in raw_centroids]
+    prev_names, prev_cents = registry_centroids("function")
+    if not prev_names:  # first run with the registry: bootstrap from the last hand-labelled brain
+        prev_names, prev_cents = _labelled_brain_centroids(SCRIPT_DIR / "ml_inference_brain_functions_labeled.txt")
+    carried = carry_names(new_cents, prev_names, prev_cents, scale=dict(zip(cluster_features, scaler.scale_)))
+    prev_defs = _registry_definitions("function")
+    professional_names, definitions = [], {}
+    for i, nm in enumerate(carried):
+        drivers = pd.Series(kmeans.cluster_centers_[i], index=cluster_features).sort_values(ascending=False)
+        top = [_pretty_feature(f) for f in drivers.index[:3]]
+        if nm is None or nm in professional_names:
+            nm = f"{top[0]} / {top[1]} Functions"
+            definitions[nm] = f"NEW in this fit (no saved match): high {', '.join(top).lower()}"
+        else:
+            definitions[nm] = prev_defs.get(nm) or f"high {', '.join(top).lower()}"
+        professional_names.append(nm)
+    assert_names_ok("function", professional_names)
+    dna_sources = {f[len("log_density_"):]: COLUMN_SIGNAL_MAP.get(f[len("log_density_"):], f[len("log_density_"):])
+                   for f in cluster_features if f.startswith("log_density_")}
+    shares = pd.Series(cluster_labels).value_counts(normalize=True)
+    if canonical:
+      save_level("function", [
+        {"name": n, "definition": definitions[n], "share": round(float(shares.get(i, 0.0)), 4),
+         "centroid": {f: round(v, 5) for f, v in new_cents[i].items()}}
+        for i, n in enumerate(professional_names)],
+        meta={"k": int(best_k), "encapsulation_weight": encapsulation_weight, "feature_space": "raw (pre-scaler)"})
+    print("\n🏷️  Function archetype names (carried from the saved taxonomy where matched):")
+    for i, n in enumerate(professional_names):
+        print(f"   {i:>2}: {n}  [{'carried' if carried[i] == n else 'NEW'}]  {shares.get(i, 0)*100:.1f}%")
 
     py_string = "ML_INFERENCE_BRAIN = {\n"
     py_string += f"    'SCALER_MEDIANS': {medians},\n"
@@ -488,18 +557,24 @@ def run_dna_clustering(target_language=None, force_k=None, accuracy='standard', 
     py_string += f"    'FEATURE_NAMES': {cluster_features},\n"
     py_string += f"    'FEATURE_WEIGHTS': {[round(w, 3) for w in feature_weights.tolist()]},\n"
     py_string += f"    'CAP_VALUES': {cap_values},\n"
+    py_string += f"    'DNA_SOURCES': {dna_sources},\n"
+    py_string += f"    'cluster_names': {professional_names},\n"
     py_string += f"    'ARCHETYPES_K{k_values[0]}': {{\n"
 
     for i, name in enumerate(professional_names):
         if i < len(kmeans.cluster_centers_):
             centroid = [round(x, 3) for x in kmeans.cluster_centers_[i].tolist()]
-            py_string += f"        '{name}': {centroid},\n"
+            py_string += f"        {f'{i}: {name}'!r}: {centroid},\n"
 
     py_string += "    }\n"
     py_string += "}\n"
 
     with open(brain_output_path, 'w', encoding='utf-8') as f:
         f.write(py_string)
+    if canonical:
+        # master_db_updater + the engine bake read the labelled brain; keep it the same file.
+        with open(SCRIPT_DIR / "ml_inference_brain_functions_labeled.txt", 'w', encoding='utf-8') as f:
+            f.write(py_string)
         
     print(f"\n🧠 ML Inference Brain exported to: {brain_output_path}")
     
@@ -520,6 +595,9 @@ if __name__ == "__main__":
     parser.add_argument('--language', type=str, default=None, help="Filter by specific language (e.g., python)")
     parser.add_argument('--clusters', type=int, default=None, help="Force a specific number of clusters")
     parser.add_argument('--accuracy', type=str, choices=['micro', 'low', 'standard', 'medium', 'high'], default='standard', help="Set the rigorousness of the math engine")
+    parser.add_argument('--canonical', action='store_true',
+                        help="This fit is the shipping taxonomy: also write ml_inference_brain_functions_labeled.txt "
+                             "(read by master_db_updater + the engine bake) and save the names to archetype_taxonomy.json.")
     parser.add_argument('--encapsulation-weight', type=float, default=1.0,
                          help="Down-weight def_encapsulation (e.g. 0.3) to surface secondary "
                               "archetypes; outputs are tagged _encap<W> so they don't clobber the default.")
@@ -534,4 +612,4 @@ if __name__ == "__main__":
         args.accuracy = 'high'
         
     run_dna_clustering(target_language=args.language, force_k=args.clusters, accuracy=args.accuracy,
-                       encapsulation_weight=args.encapsulation_weight)
+                       encapsulation_weight=args.encapsulation_weight, canonical=args.canonical)
