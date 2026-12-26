@@ -29,10 +29,118 @@ class TeeLogger(object):
     def close(self):
         self.log_file.close()
 
+_CONTAINER_NAME_MARKERS = ('_corpus', 'top_200', '_systems')
+_GIT_CONTAINER_MIN_REPOS = 2
+_GIT_CONTAINER_MIN_FRACTION = 0.5
+_GIT_CONTAINER_ABSOLUTE_MIN = 5
+
+
+def _is_git_repo(path):
+    """Return True if path is a Git repository (directory or worktree/submodule .git file)."""
+    return (path / ".git").exists()
+
+
+def _visible_subdirs(path):
+    """Return sorted non-hidden, non-_archives immediate subdirectories of path."""
+    return [
+        child for child in sorted(path.iterdir())
+        if child.is_dir() and not child.name.startswith('.') and child.name != '_archives'
+    ]
+
+
+def _count_git_repos_in_container(path):
+    """Count direct Git-repo subdirectories in path."""
+    return sum(1 for d in _visible_subdirs(path) if _is_git_repo(d))
+
+
+def _is_git_container(path):
+    """Return True if path's immediate subdirectories look like a bundle of independent Git repos.
+
+    Requires at least 2 direct Git-repo subdirectories AND either:
+    - at least 50% of visible subdirectories are Git repos, OR
+    - at least 5 visible subdirectories are Git repos (handles mixed containers of
+      Git + naked repos where loose files also sit at the container root).
+    """
+    subdirs = _visible_subdirs(path)
+    if not subdirs:
+        return False
+    git_count = sum(1 for d in subdirs if _is_git_repo(d))
+    return (
+        git_count >= _GIT_CONTAINER_MIN_REPOS
+        and (
+            git_count / len(subdirs) >= _GIT_CONTAINER_MIN_FRACTION
+            or git_count >= _GIT_CONTAINER_ABSOLUTE_MIN
+        )
+    )
+
+
+def _nested_git_repo_count(path, max_depth=2):
+    """Return total Git repos inside nested container subdirs if path wraps Git containers, else 0.
+
+    Catches layouts like ``python_vendoring_hunt/`` which carries a loose top-level DB file
+    beside a ``repos/`` subdirectory holding 70 independently-git'd projects. Avoids
+    false positives on a naked repo with a small vendored ``third_party/`` folder by
+    requiring either >= 50% of visible subdirectories to be Git repos/containers or
+    >= 5 Git repos inside nested container subdirectories.
+    """
+    if max_depth <= 0:
+        return 0
+    subdirs = _visible_subdirs(path)
+    if not subdirs:
+        return 0
+
+    repo_or_container_dirs = 0
+    nested_git_repos = 0
+    for d in subdirs:
+        if _is_git_repo(d):
+            repo_or_container_dirs += 1
+        elif _is_git_container(d):
+            repo_or_container_dirs += 1
+            nested_git_repos += _count_git_repos_in_container(d)
+        elif max_depth > 1:
+            sub_count = _nested_git_repo_count(d, max_depth=max_depth - 1)
+            if sub_count > 0:
+                repo_or_container_dirs += 1
+                nested_git_repos += sub_count
+
+    if nested_git_repos == 0:
+        return 0
+    if (
+        repo_or_container_dirs / len(subdirs) >= _GIT_CONTAINER_MIN_FRACTION
+        or nested_git_repos >= _GIT_CONTAINER_ABSOLUTE_MIN
+    ):
+        return nested_git_repos
+    return 0
+
+
+def _expand_container(container_dir, max_depth=2):
+    """Expand a container directory into its constituent repo targets.
+
+    Accepts each visible subdirectory as a repo (even if it lacks ``.git``), except
+    that any non-Git subdirectory which is itself a Git-repo container (e.g.
+    ``python_vendoring_hunt/repos/``) is expanded recursively instead of being
+    returned as a single multi-repo target.
+    """
+    repos = []
+    for sub_item in _visible_subdirs(container_dir):
+        if _is_git_repo(sub_item):
+            repos.append(sub_item)
+        elif max_depth > 0 and (
+            _is_git_container(sub_item)
+            or _nested_git_repo_count(sub_item, max_depth=max_depth - 1) > 0
+        ):
+            repos.extend(_expand_container(sub_item, max_depth=max_depth - 1))
+        else:
+            repos.append(sub_item)
+    return repos
+
+
 def get_target_folders(data_dir):
     """
     Intelligently resolves target folders using Git tracking, naming conventions, 
-    and root-file heuristics to natively support tarball/zip 'Naked Repos'.
+    nested Git-repo detection, and root-file heuristics to natively support
+    tarball/zip 'Naked Repos' without misclassifying multi-repo bundles that
+    carry loose top-level files (e.g. a merged SQLite DB beside a repos/ dir).
     """
     targets = []
     
@@ -40,26 +148,21 @@ def get_target_folders(data_dir):
         print(f"❌ Error: Directory {data_dir} not found.")
         sys.exit(1)
         
-    for item in sorted(data_dir.iterdir()):
-        if not item.is_dir() or item.name.startswith('.') or item.name == '_archives':
-            continue
-            
+    for item in _visible_subdirs(data_dir):
         # 1. Direct Git Repo
-        if (item / ".git").is_dir():
+        if _is_git_repo(item):
             print(f"🎯 Direct Repo Detected : {item.name}")
             targets.append(item)
             continue
             
-        # 2. Container Heuristics (Named corpus/lists, or lacks root files)
-        is_container_by_name = any(x in item.name.lower() for x in ['_corpus', 'top_200', '_systems'])
+        # 2. Container Heuristics (Named corpus/lists, lacks root files, or
+        #    contains multiple independent Git repos directly or one level deeper)
+        is_container_by_name = any(x in item.name.lower() for x in _CONTAINER_NAME_MARKERS)
         has_root_files = any(child.is_file() for child in item.iterdir())
+        is_git_container = _is_git_container(item) or _nested_git_repo_count(item) > 0
         
-        if is_container_by_name or not has_root_files:
-            container_repos = []
-            for sub_item in sorted(item.iterdir()):
-                # Accept the sub-item as a repo even if it lacks a .git folder
-                if sub_item.is_dir() and not sub_item.name.startswith('.'):
-                    container_repos.append(sub_item)
+        if is_container_by_name or not has_root_files or is_git_container:
+            container_repos = _expand_container(item)
             
             if container_repos:
                 print(f"📦 Container Detected   : {item.name} (Found {len(container_repos)} repos inside)")
